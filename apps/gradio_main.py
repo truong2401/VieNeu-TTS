@@ -872,6 +872,52 @@ def resolve_voice_id(v_id: str) -> str:
             
     return v_id
 
+# --- Voice preview (nghe thử giọng mẫu) ---
+PREVIEW_TEXT = "Xin chào, đây là giọng đọc thử của tôi. Bạn thấy giọng này thế nào?"
+_PREVIEW_CACHE: dict = {}
+
+
+def preview_voice(voice_choice: str):
+    """Read a short fixed sentence with the selected preset voice (v3) so the user can
+    hear it before generating. Results are cached per voice for this session."""
+    if not model_loaded or tts is None:
+        gr.Warning("Vui lòng tải model trước.")
+        return None
+    if not voice_choice or "⚠️" in str(voice_choice):
+        gr.Warning("Hãy chọn một giọng mẫu trước.")
+        return None
+    if "v3" not in (current_backbone or "").lower():
+        gr.Warning("Nghe thử hiện chỉ hỗ trợ VieNeu-TTS v3.")
+        return None
+    try:
+        v_id = resolve_voice_id(voice_choice)
+        key = (current_backbone, v_id)
+        cached = _PREVIEW_CACHE.get(key)
+        if cached and os.path.exists(cached):
+            return cached
+        from vieneu_utils.phonemize_text import phonemize_text_with_emotions
+        voice_data = tts.get_preset_voice(v_id)
+        ref_codes = voice_data.get("codes")
+        if "torch" in sys.modules:
+            import torch
+            if isinstance(ref_codes, torch.Tensor):
+                ref_codes = ref_codes.cpu().numpy()
+        wav = tts.engine.infer(
+            phonemes=phonemize_text_with_emotions(PREVIEW_TEXT),
+            speaker_emb=voice_data["speaker_emb"], ref_codes=ref_codes,
+            use_ref_codes=True, temperature=0.4, max_new_frames=300)
+        if wav is None or len(wav) == 0:
+            gr.Warning("Không tạo được bản nghe thử.")
+            return None
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as f:
+            sf.write(f.name, wav, getattr(tts, "sample_rate", 48000))
+        _PREVIEW_CACHE[key] = f.name
+        return f.name
+    except Exception as e:
+        gr.Warning(f"Lỗi nghe thử: {e}")
+        return None
+
+
 # --- 2. DATA & HELPERS ---
 
 # Phong cách đọc (style) đã bỏ trên v3 Turbo: style nằm sẵn trong reference
@@ -2062,6 +2108,9 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                             choices=[], value=None, label="Giọng mẫu", allow_custom_value=True,
                             info="Giọng bạn lưu ở tab Voice Cloning cũng nằm trong danh sách này.",
                         )
+                        with gr.Row():
+                            btn_preview = gr.Button("🔊 Nghe thử giọng này", size="sm", variant="secondary", scale=1)
+                            preview_audio = gr.Audio(label="Nghe thử", type="filepath", scale=3, interactive=False)
                         generation_mode = gr.Radio(
                             ["Standard (Một lần)"],
                             value="Standard (Một lần)",
@@ -2144,6 +2193,9 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
                         )
                         srt_file = gr.File(label="📝 File phụ đề .srt", file_types=[".srt"], file_count="single", type="filepath")
                         srt_voice = gr.Dropdown(choices=[], value=None, label="Giọng mẫu", allow_custom_value=True)
+                        with gr.Row():
+                            btn_preview_srt = gr.Button("🔊 Nghe thử giọng này", size="sm", variant="secondary", scale=1)
+                            preview_audio_srt = gr.Audio(label="Nghe thử", type="filepath", scale=3, interactive=False)
                         with gr.Row():
                             srt_keep_timing = gr.Checkbox(
                                 value=True, label="Giữ đúng mốc thời gian",
@@ -2620,6 +2672,9 @@ with gr.Blocks(theme=theme, css=css, title="VieNeu-TTS", head=head_html) as demo
             _btn.click(lambda: gr.update(visible=False), outputs=[srt_download_btn])
         gen_event.then(build_srt_file, inputs=[make_srt], outputs=[srt_download_btn])
         clone_gen_event.then(build_srt_file, inputs=[make_srt], outputs=[srt_download_btn])
+
+        btn_preview.click(preview_voice, inputs=[voice_select], outputs=[preview_audio])
+        btn_preview_srt.click(preview_voice, inputs=[srt_voice], outputs=[preview_audio_srt])
 
         btn_stop.click(fn=request_stop, outputs=[audio_output, status_output, estimate_output, btn_stop])
 
